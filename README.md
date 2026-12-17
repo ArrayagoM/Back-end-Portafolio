@@ -30,7 +30,11 @@ Auditorías pasivas para clientes, con autorización firmada y revisión humana 
 | `PATCH /engagements/:id/findings/:fid` | `{ status: 'confirmado' \| 'descartado' \| 'pendiente', note }` (descartar exige motivo) |
 | `GET /engagements/:id/report?format=md\|html` | Informe con solo los hallazgos confirmados, CVSS 3.1 y referencia OWASP WSTG. Con pendientes responde 409 (`&borrador=1` para un borrador marcado) |
 
-Limitaciones: en Vercel los datos viven en `/tmp` y se pierden al reiniciar la función, así que hace falta una base de datos antes de usarlo con clientes reales. La fase pasiva puede tardar más que el límite de tiempo de una función de Vercel en planes chicos.
+**Dónde se guarda:** en la misma MongoDB del backend (`URL_DEPLOY`), colección `pentest_engagements`, sin costo extra. Sin `URL_DEPLOY` se guarda en archivos (`DATA_DIR`), solo para desarrollo. Cada cambio lleva número de versión: si dos pedidos tocan la misma auditoría a la vez, el segundo recibe 409 en vez de pisar al primero. La bitácora está encadenada con SHA-256: si alguien la edita a mano en la base, la auditoría se frena y no se emite informe.
+
+**Informe:** portada, resumen ejecutivo en lenguaje simple (armado con reglas fijas, no con IA), nivel de riesgo general, plan de corrección por plazos (ya / 30 días / 90 días), tabla de hallazgos con referencia H-01, H-02…, detalle con qué significa para el negocio, evidencia y corrección, y anexos (autorización, metodología, controles revisados, limitaciones, declaración firmada del auditor y huella final de la bitácora). La versión HTML está preparada para imprimir a PDF en A4 desde el navegador.
+
+Limitaciones: la carta de autorización es un modelo y tiene que revisarla un abogado antes de usarla con clientes. Todavía no se probó contra un sitio real de punta a punta. La fase pasiva puede tardar más que el límite de tiempo de una función de Vercel en planes chicos si se cargan muchos dominios.
 
 Tests: `npm run test:agencia` (sin red).
 

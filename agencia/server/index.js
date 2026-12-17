@@ -176,6 +176,8 @@ export function createApp(opts = {}) {
   } : null;
   const operatorFails = new SlidingLimiter({ windowMs: 600_000, max: 5 }); // codigo de operador: 5 errores / 10 min por IP
   const pentest = { verifier: verifyDomain, runner: runPassive, ...(opts.pentest || {}) };
+  // Donde se guardan las auditorias: opts.pentestStore (MongoDB desde el backend) o archivos en DATA_DIR.
+  const engagements = Eng.createEngagementService(opts.pentestStore);
   let passiveRunning = false;
   const slots = createSlots(cfg.maxConcurrent);
   const sseByIp = new Map();
@@ -449,29 +451,37 @@ export function createApp(opts = {}) {
     const method = req.method;
     try {
       if (parts.length === 2) {
-        if (method === 'GET') return sendJSON(res, 200, { engagements: Eng.list().map((e) => ({ id: e.id, createdAt: e.createdAt, client: e.scope.client.name, domains: e.scope.targets.map((t) => t.domain), status: Eng.status(e) })) });
-        if (method === 'POST') return sendJSON(res, 201, { engagement: Eng.publicView(Eng.create(await readJSON(req, 64 * 1024))) });
+        if (method === 'GET') {
+          const all = await engagements.list();
+          return sendJSON(res, 200, { storage: engagements.kind, engagements: all.map((e) => ({ id: e.id, createdAt: e.createdAt, client: e.scope.client.name, domains: e.scope.targets.map((t) => t.domain), status: Eng.status(e) })) });
+        }
+        if (method === 'POST') return sendJSON(res, 201, { engagement: Eng.publicView(await engagements.create(await readJSON(req, 64 * 1024))) });
         throw new HttpError(405, 'Metodo no permitido');
       }
-      const eng = Eng.load(parts[2]);
+      const id = parts[2];
       const sub = parts.slice(3).join('/');
       if (sub === '') {
         if (method !== 'GET') throw new HttpError(405, 'Metodo no permitido');
-        return sendJSON(res, 200, { engagement: Eng.publicView(eng) });
+        return sendJSON(res, 200, { engagement: Eng.publicView(await engagements.get(id)) });
       }
       if (sub === 'authorization') {
         if (method === 'GET') {
+          const eng = await engagements.get(id);
           const md = Buffer.from(buildAuthorizationLetter(eng, cfg.pentestOperator));
           res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Length': md.length, 'Cache-Control': 'no-store', 'Content-Disposition': `attachment; filename="autorizacion-${eng.id}.md"` });
           return res.end(md);
         }
-        if (method === 'POST') return sendJSON(res, 200, { engagement: Eng.publicView(Eng.recordAuthorization(eng, await readJSON(req, 8192))) });
+        if (method === 'POST') {
+          const body = await readJSON(req, 8192);
+          const { eng } = await engagements.update(id, (e) => Eng.recordAuthorization(e, body));
+          return sendJSON(res, 200, { engagement: Eng.publicView(eng) });
+        }
         throw new HttpError(405, 'Metodo no permitido');
       }
       if (sub === 'verify') {
         if (method !== 'POST') throw new HttpError(405, 'Metodo no permitido');
         const body = await readJSON(req, 4096);
-        const result = await Eng.verifyTarget(eng, body && body.domain, pentest.verifier);
+        const { eng, result } = await engagements.update(id, (e) => Eng.verifyTarget(e, body && body.domain, pentest.verifier));
         return sendJSON(res, 200, { result, engagement: Eng.publicView(eng) });
       }
       if (sub === 'passive') {
@@ -479,18 +489,23 @@ export function createApp(opts = {}) {
         await readBody(req, 1024);
         if (passiveRunning) throw new HttpError(409, 'Ya hay una auditoria pasiva corriendo. Esperá a que termine.');
         passiveRunning = true;
+        let eng;
         try {
-          await Eng.runPassivePhase(eng, pentest.runner);
+          ({ eng } = await engagements.update(id, (e) => Eng.runPassivePhase(e, pentest.runner)));
         } finally { passiveRunning = false; }
         return sendJSON(res, 200, { engagement: Eng.publicView(eng) });
       }
       if (parts[3] === 'findings' && parts.length === 5) {
         if (method !== 'PATCH') throw new HttpError(405, 'Metodo no permitido');
+        let fid;
+        try { fid = decodeURIComponent(parts[4]); } catch { throw new HttpError(404, 'Hallazgo no encontrado'); }
         const body = await readJSON(req, 8192);
-        return sendJSON(res, 200, { engagement: Eng.publicView(Eng.reviewFinding(eng, (() => { try { return decodeURIComponent(parts[4]); } catch { throw new HttpError(404, 'Hallazgo no encontrado'); } })(), body || {})) });
+        const { eng } = await engagements.update(id, (e) => Eng.reviewFinding(e, fid, body || {}));
+        return sendJSON(res, 200, { engagement: Eng.publicView(eng) });
       }
       if (sub === 'report') {
         if (method !== 'GET') throw new HttpError(405, 'Metodo no permitido');
+        const eng = await engagements.get(id);
         const q = new URL(req.url, 'http://localhost').searchParams;
         const data = buildReportData(eng, { operator: cfg.pentestOperator, allowPending: q.get('borrador') === '1' });
         const html = q.get('format') === 'html';
