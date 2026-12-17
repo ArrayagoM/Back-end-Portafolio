@@ -11,6 +11,29 @@ La agencia de agentes (entrevista → análisis → diseño → desarrollo → Q
 - Datos efímeros en `/tmp` (Vercel). Orígenes permitidos: `AGENCIA_ALLOWED_ORIGINS` o `FRONTEND_URL` (coma) + dominios propios.
 - La interfaz está en el portafolio (`/agencia-demo`) y apunta acá con `?api=<url>/agencia`.
 
+### Auditorías de seguridad, fase 1 (`/agencia/api/engagements`)
+
+Auditorías pasivas para clientes, con autorización firmada y revisión humana de cada hallazgo. Solo para el operador.
+
+- **Activación:** definir `PENTEST_OPERATOR_CODE` (un código largo). Sin esa variable toda la sección responde 503. Cada pedido lleva la cabecera `X-Operator-Code`; 5 errores en 10 minutos bloquean la IP.
+- **Datos del auditor en la carta y el informe:** `PENTEST_OPERATOR_NAME`, `PENTEST_OPERATOR_BRAND`, `PENTEST_OPERATOR_EMAIL`.
+- **Orden obligatorio:** alcance → carta firmada registrada → dominio verificado → fase pasiva → revisar hallazgos → informe. Fuera de la ventana de fechas no corre nada. La fase activa no existe todavía.
+
+| Método y ruta | Qué hace |
+|---|---|
+| `POST /engagements` | Crea la auditoría: `{ client:{name, contactName, contactEmail, emergencyPhone?}, targets:[dominios], window:{start, end}, exclusions?, notes? }` |
+| `GET /engagements` · `GET /engagements/:id` | Lista y detalle (estado, bloqueos, instrucciones de verificación por dominio) |
+| `GET /engagements/:id/authorization` | Modelo de carta en Markdown para que firme el cliente (revisarla con un abogado) |
+| `POST /engagements/:id/authorization` | Registra la carta firmada: `{ signedByName, signedByRole, signedAt:'AAAA-MM-DD', documentSha256, receivedBy }` (`sha256sum carta.pdf`) |
+| `POST /engagements/:id/verify` | `{ domain }`: busca el código en el TXT `_agencia-audit.<dominio>` o en `/.well-known/agencia-audit.txt` |
+| `POST /engagements/:id/passive` | Corre la fase pasiva: SPF, DMARC, CAA, certificado TLS, redirección a HTTPS, cabeceras de seguridad, cookies y security.txt |
+| `PATCH /engagements/:id/findings/:fid` | `{ status: 'confirmado' \| 'descartado' \| 'pendiente', note }` (descartar exige motivo) |
+| `GET /engagements/:id/report?format=md\|html` | Informe con solo los hallazgos confirmados, CVSS 3.1 y referencia OWASP WSTG. Con pendientes responde 409 (`&borrador=1` para un borrador marcado) |
+
+Limitaciones: en Vercel los datos viven en `/tmp` y se pierden al reiniciar la función, así que hace falta una base de datos antes de usarlo con clientes reales. La fase pasiva puede tardar más que el límite de tiempo de una función de Vercel en planes chicos.
+
+Tests: `npm run test:agencia` (sin red).
+
 ## Reseñas (`/api/review/*`)
 
 Solo se muestran reseñas **reales y aprobadas**. Las 52 reseñas de ejemplo que se sembraban al arrancar se eliminaron del código y ya no se muestran ni cuentan para el puntaje.

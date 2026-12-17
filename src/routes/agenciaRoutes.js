@@ -41,7 +41,7 @@ router.use((req, res, next) => {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PATCH, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Access-Code');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Access-Code, X-Operator-Code');
       res.setHeader('Access-Control-Max-Age', '600');
     } else if (req.method === 'OPTIONS') {
       return res.status(403).json({ error: 'Origen no permitido' });

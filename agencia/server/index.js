@@ -7,6 +7,11 @@ import { loadDeps, startProject, answerAndAdvance, runPipeline, isRunning, readS
 import { createMock } from '../core/llm/mock.js';
 import { readConfig, SlidingLimiter, createSlots, clientIp, viaHttps, codeMatches, createKillSwitch, DISABLED_HTML } from './demo.js';
 import { createAuditManager, AuditError, answersFromReport, completeAnswers, AUDIT_ID_RE } from '../core/audits.js';
+import * as Eng from '../core/pentest/engagements.js';
+import { buildAuthorizationLetter } from '../core/pentest/authorization.js';
+import { verifyDomain } from '../core/pentest/verify.js';
+import { runPassive } from '../core/pentest/passive.js';
+import { buildReportData, renderMarkdown, renderHtml, ReportError } from '../core/pentest/report.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(__filename), '..');
@@ -169,6 +174,9 @@ export function createApp(opts = {}) {
     logos: new SlidingLimiter({ windowMs: 3600_000, max: cfg.logosPerHour }),
     unlockFails: new SlidingLimiter({ windowMs: 600_000, max: 5 }),
   } : null;
+  const operatorFails = new SlidingLimiter({ windowMs: 600_000, max: 5 }); // codigo de operador: 5 errores / 10 min por IP
+  const pentest = { verifier: verifyDomain, runner: runPassive, ...(opts.pentest || {}) };
+  let passiveRunning = false;
   const slots = createSlots(cfg.maxConcurrent);
   const sseByIp = new Map();
   const mock = createMock();
@@ -236,6 +244,7 @@ export function createApp(opts = {}) {
       limits.unlockFails.record(ctx.ip);
       return sendJSON(res, 200, { ok: false });
     }
+    if (parts[1] === 'engagements') return handleEngagements(req, res, parts, ctx);
     if (parts[1] === 'audits') return handleAudits(req, res, parts, ctx);
     if (parts[1] !== 'projects') throw new HttpError(404, 'Ruta no encontrada');
 
@@ -413,6 +422,91 @@ export function createApp(opts = {}) {
     throw new HttpError(404, 'Ruta no encontrada');
   }
 
+  /**
+   * Auditorias de seguridad contratadas. Solo para el operador (cabecera X-Operator-Code con PENTEST_OPERATOR_CODE).
+   * Sin ese codigo configurado, toda la seccion responde 503: nunca queda abierta al publico.
+   */
+  function requireOperator(req, ctx) {
+    if (!cfg.pentestCode) throw new HttpError(503, 'Las auditorias de seguridad no estan habilitadas en este servidor (falta PENTEST_OPERATOR_CODE).');
+    const wait = operatorFails.retryAfter(ctx.ip);
+    if (wait) throw tooMany(wait, 'Demasiados intentos con codigo incorrecto. Probá de nuevo en unos minutos.');
+    const given = req.headers['x-operator-code'];
+    if (typeof given !== 'string' || !codeMatches(given, cfg.pentestCode)) {
+      operatorFails.record(ctx.ip);
+      throw new HttpError(401, 'Codigo de operador incorrecto.');
+    }
+  }
+
+  function engError(e) {
+    if (e instanceof Eng.EngagementError || e instanceof ReportError) {
+      return new HttpError(e.status, e.message, e.errors ? { errors: e.errors } : undefined);
+    }
+    return e;
+  }
+
+  async function handleEngagements(req, res, parts, ctx) {
+    requireOperator(req, ctx);
+    const method = req.method;
+    try {
+      if (parts.length === 2) {
+        if (method === 'GET') return sendJSON(res, 200, { engagements: Eng.list().map((e) => ({ id: e.id, createdAt: e.createdAt, client: e.scope.client.name, domains: e.scope.targets.map((t) => t.domain), status: Eng.status(e) })) });
+        if (method === 'POST') return sendJSON(res, 201, { engagement: Eng.publicView(Eng.create(await readJSON(req, 64 * 1024))) });
+        throw new HttpError(405, 'Metodo no permitido');
+      }
+      const eng = Eng.load(parts[2]);
+      const sub = parts.slice(3).join('/');
+      if (sub === '') {
+        if (method !== 'GET') throw new HttpError(405, 'Metodo no permitido');
+        return sendJSON(res, 200, { engagement: Eng.publicView(eng) });
+      }
+      if (sub === 'authorization') {
+        if (method === 'GET') {
+          const md = Buffer.from(buildAuthorizationLetter(eng, cfg.pentestOperator));
+          res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Length': md.length, 'Cache-Control': 'no-store', 'Content-Disposition': `attachment; filename="autorizacion-${eng.id}.md"` });
+          return res.end(md);
+        }
+        if (method === 'POST') return sendJSON(res, 200, { engagement: Eng.publicView(Eng.recordAuthorization(eng, await readJSON(req, 8192))) });
+        throw new HttpError(405, 'Metodo no permitido');
+      }
+      if (sub === 'verify') {
+        if (method !== 'POST') throw new HttpError(405, 'Metodo no permitido');
+        const body = await readJSON(req, 4096);
+        const result = await Eng.verifyTarget(eng, body && body.domain, pentest.verifier);
+        return sendJSON(res, 200, { result, engagement: Eng.publicView(eng) });
+      }
+      if (sub === 'passive') {
+        if (method !== 'POST') throw new HttpError(405, 'Metodo no permitido');
+        await readBody(req, 1024);
+        if (passiveRunning) throw new HttpError(409, 'Ya hay una auditoria pasiva corriendo. Esperá a que termine.');
+        passiveRunning = true;
+        try {
+          await Eng.runPassivePhase(eng, pentest.runner);
+        } finally { passiveRunning = false; }
+        return sendJSON(res, 200, { engagement: Eng.publicView(eng) });
+      }
+      if (parts[3] === 'findings' && parts.length === 5) {
+        if (method !== 'PATCH') throw new HttpError(405, 'Metodo no permitido');
+        const body = await readJSON(req, 8192);
+        return sendJSON(res, 200, { engagement: Eng.publicView(Eng.reviewFinding(eng, (() => { try { return decodeURIComponent(parts[4]); } catch { throw new HttpError(404, 'Hallazgo no encontrado'); } })(), body || {})) });
+      }
+      if (sub === 'report') {
+        if (method !== 'GET') throw new HttpError(405, 'Metodo no permitido');
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const data = buildReportData(eng, { operator: cfg.pentestOperator, allowPending: q.get('borrador') === '1' });
+        const html = q.get('format') === 'html';
+        const out = Buffer.from(html ? renderHtml(data) : renderMarkdown(data));
+        const headers = { ...BASE_HEADERS, 'Content-Type': html ? 'text/html; charset=utf-8' : 'text/markdown; charset=utf-8', 'Content-Length': out.length, 'Cache-Control': 'no-store' };
+        if (html) headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'";
+        else headers['Content-Disposition'] = `attachment; filename="informe-${eng.id}.md"`;
+        res.writeHead(200, headers);
+        return res.end(out);
+      }
+      throw new HttpError(404, 'Ruta no encontrada');
+    } catch (e) {
+      throw engError(e);
+    }
+  }
+
   function handleSSE(req, res, id, deps, ctx) {
     if (DEMO) {
       const n = sseByIp.get(ctx.ip) || 0;
@@ -511,7 +605,7 @@ export function createApp(opts = {}) {
   }
 
   const server = http.createServer((req, res) => { handler(req, res); });
-  server.on('close', () => { if (limits) for (const l of Object.values(limits)) l.stop(); });
+  server.on('close', () => { operatorFails.stop(); if (limits) for (const l of Object.values(limits)) l.stop(); });
   server.keepAliveTimeout = 5000;
   return server;
 }
