@@ -8,10 +8,12 @@
     "dev": "nodemon ./index.js",
     "seed": "node src/scripts/seedRaffle.js",
     "test": "jest",
-    "test:users": "jest tests/user.test.js"
+    "test:users": "jest tests/user.test.js",
+    "test:agencia": "node --test agencia/test/pentest.test.js"
   },
   "jest": {
-    "testEnvironment": "node"
+    "testEnvironment": "node",
+    "testPathIgnorePatterns": ["/node_modules/", "/agencia/"]
   },
   "keywords": [],
   "author": "JMA",

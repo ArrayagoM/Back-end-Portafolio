@@ -30,6 +30,13 @@ export function readConfig(env = process.env) {
     embedOrigins,
     allowedHosts,
     disabled: flag(env.DEMO_DISABLED),
+    // Auditorias de seguridad (/api/engagements): apagadas si no hay codigo de operador.
+    pentestCode: String(env.PENTEST_OPERATOR_CODE ?? '').trim().slice(0, 256),
+    pentestOperator: {
+      name: String(env.PENTEST_OPERATOR_NAME ?? '').trim().slice(0, 120),
+      brand: String(env.PENTEST_OPERATOR_BRAND ?? '').trim().slice(0, 120),
+      email: String(env.PENTEST_OPERATOR_EMAIL ?? '').trim().slice(0, 254),
+    },
   };
 }
 

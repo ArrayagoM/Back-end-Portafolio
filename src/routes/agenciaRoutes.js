@@ -3,7 +3,9 @@
 // El código de la agencia (carpeta /agencia, ESM y sin dependencias) trae su propio servidor HTTP; acá se le
 // pasan las peticiones tal cual (server.emit('request')) y se resuelve lo que el entorno serverless necesita:
 //  - modo demo público ACTIVADO por defecto: sin clave de acceso usa el LLM simulado, con límites por IP;
-//  - datos en /tmp (efímero en Vercel); la oficina es una demostración, no almacena nada importante;
+//  - datos de la oficina en /tmp (efímero en Vercel); la oficina es una demostración, no almacena nada importante;
+//  - las auditorías de seguridad (clientes, cartas firmadas, hallazgos) SÍ se guardan: en la misma MongoDB del
+//    backend (URL_DEPLOY), colección pentest_engagements. Sin URL_DEPLOY quedan en archivos (solo para desarrollo);
 //  - CORS con lista de orígenes permitidos (la interfaz vive en el portafolio, no en este servidor).
 const { Router } = require('express');
 
@@ -26,10 +28,29 @@ process.env.TRUST_PROXY = process.env.TRUST_PROXY ?? 'all';
 process.env.PACE = process.env.PACE ?? (process.env.VERCEL ? '150' : '700');
 process.env.DATA_DIR = process.env.DATA_DIR ?? (process.env.VERCEL ? '/tmp/agencia-data' : require('path').join(process.cwd(), 'tmp', 'agencia-data'));
 
+// Colección de MongoDB para las auditorías, usando la conexión que ya abre index.js (connectDB).
+async function pentestCollection() {
+  const mongoose = require('mongoose');
+  const conn = mongoose.connection;
+  if (conn.readyState !== 1) {
+    let timer;
+    await Promise.race([
+      conn.asPromise(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('MongoDB no respondió a tiempo')), 10000); }),
+    ]).finally(() => clearTimeout(timer));
+  }
+  return conn.db.collection('pentest_engagements');
+}
+
 let serverPromise = null;
 function getServer() {
   if (!serverPromise) {
-    serverPromise = import('../../agencia/server/index.js').then((m) => m.createApp());
+    serverPromise = Promise.all([
+      import('../../agencia/server/index.js'),
+      import('../../agencia/core/pentest/stores.js'),
+    ]).then(([m, stores]) => m.createApp({
+      pentestStore: process.env.URL_DEPLOY ? stores.mongoStore(pentestCollection) : stores.fileStore(),
+    }));
   }
   return serverPromise;
 }
@@ -41,7 +62,7 @@ router.use((req, res, next) => {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PATCH, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Access-Code');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Access-Code, X-Operator-Code');
       res.setHeader('Access-Control-Max-Age', '600');
     } else if (req.method === 'OPTIONS') {
       return res.status(403).json({ error: 'Origen no permitido' });
